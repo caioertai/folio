@@ -14,6 +14,7 @@
 #include <QPainter>
 #include <QPdfWriter>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QThread>
@@ -3579,20 +3580,32 @@ private slots:
         const QString plain = dir.filePath("clip.mp4");
         const QString turned = dir.filePath("turned.mp4");
         const QString garbage = dir.filePath("notes.mp4");
-        QCOMPARE(QProcess::execute(QStringLiteral("ffmpeg"),
-                                   {QStringLiteral("-y"), QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"),
-                                    QStringLiteral("error"), QStringLiteral("-f"), QStringLiteral("lavfi"),
-                                    QStringLiteral("-i"), QStringLiteral("color=c=red:s=320x240:d=0.04"),
-                                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"),
-                                    QStringLiteral("yuv420p"), plain}),
-                 0);
-        // -display_rotation is an input option: it records the display matrix
-        // and leaves the stored 320×240 frame as it is.
-        QCOMPARE(QProcess::execute(QStringLiteral("ffmpeg"),
-                                   {QStringLiteral("-y"), QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"),
-                                    QStringLiteral("error"), QStringLiteral("-display_rotation"), QStringLiteral("90"),
-                                    QStringLiteral("-i"), plain, QStringLiteral("-c"), QStringLiteral("copy"), turned}),
-                 0);
+        // mpeg4 is built into libavcodec. libx264 is optional, so a build
+        // without it can still write the clip the probe is checked against.
+        const auto encode = [](const QString &path, const QString &codec, const QStringList &extra) {
+            QStringList args{QStringLiteral("-y"), QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"),
+                             QStringLiteral("error"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+                             QStringLiteral("-i"), QStringLiteral("color=c=red:s=320x240:d=0.04"),
+                             QStringLiteral("-c:v"), codec};
+            args += extra;
+            args << path;
+            return QProcess::execute(QStringLiteral("ffmpeg"), args) == 0 && QFileInfo(path).size() > 0;
+        };
+        if (!encode(plain, QStringLiteral("mpeg4"), {QStringLiteral("-q:v"), QStringLiteral("2")})) {
+            QFile::remove(plain);
+            if (!encode(plain, QStringLiteral("libx264"), {QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p")}))
+                QSKIP("ffmpeg cannot write a test clip (no mpeg4 or libx264 encoder)");
+        }
+        // -display_rotation records the display matrix and leaves the stored
+        // 320×240 frame as it is. FFmpeg 5.1 has no such option, so the
+        // matrix is checked only when the option exists. The stored frame
+        // is checked on the clip either way.
+        const bool turnedOk = QProcess::execute(
+                                  QStringLiteral("ffmpeg"),
+                                  {QStringLiteral("-y"), QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"),
+                                   QStringLiteral("error"), QStringLiteral("-display_rotation"), QStringLiteral("90"),
+                                   QStringLiteral("-i"), plain, QStringLiteral("-c"), QStringLiteral("copy"), turned})
+                              == 0;
         write(garbage, "not a video");
 
         const auto item = [](const QString &path, const QString &kind, const QString &mime) {
@@ -3607,9 +3620,43 @@ private slots:
         QCOMPARE(backend.details().value("height").toInt(), 240);
         QVERIFY(!backend.describing());
 
-        backend.describe(item(turned, QStringLiteral("video"), QStringLiteral("video/mp4")));
-        QTRY_COMPARE(backend.details().value("width").toInt(), 240);
-        QCOMPARE(backend.details().value("height").toInt(), 320);
+        if (turnedOk) {
+            backend.describe(item(turned, QStringLiteral("video"), QStringLiteral("video/mp4")));
+            QTRY_COMPARE(backend.details().value("width").toInt(), 240);
+            QCOMPARE(backend.details().value("height").toInt(), 320);
+        }
+
+        // ffprobe before 5.1 rejects stream_side_data and exits before it
+        // reads the file. A stand-in does that, then answers the plain query
+        // with a rotate tag, and the frame comes back on its side.
+        const QString legacy = dir.filePath("legacy.mp4");
+        QVERIFY(QFile::copy(plain, legacy));
+        const QString fakeBin = dir.filePath("bin");
+        QVERIFY(QDir().mkpath(fakeBin));
+        const QString fakeProbe = fakeBin + QStringLiteral("/ffprobe");
+        write(fakeProbe,
+              "#!/bin/sh\n"
+              "for arg in \"$@\"; do\n"
+              "  case \"$arg\" in\n"
+              "    *stream_side_data*)\n"
+              "      echo \"No match for section 'stream_side_data'\" >&2\n"
+              "      echo \"Failed to set value '$arg' for option 'show_entries': Invalid argument\" >&2\n"
+              "      exit 1\n"
+              "      ;;\n"
+              "  esac\n"
+              "done\n"
+              "cat <<'EOF'\n"
+              "{\"streams\":[{\"width\":640,\"height\":360,\"sample_aspect_ratio\":\"1:1\",\"tags\":{\"rotate\":\"90\"}}]}\n"
+              "EOF\n");
+        QVERIFY(QFile::setPermissions(fakeProbe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        {
+            const QByteArray oldPath = qgetenv("PATH");
+            qputenv("PATH", QFile::encodeName(fakeBin + QLatin1Char(':') + QString::fromLocal8Bit(oldPath)));
+            const auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+            backend.describe(item(legacy, QStringLiteral("video"), QStringLiteral("video/mp4")));
+            QTRY_COMPARE(backend.details().value("width").toInt(), 360);
+            QCOMPARE(backend.details().value("height").toInt(), 640);
+        }
 
         // A file that only wears a video name contributes no size, and the
         // probe gives up at once rather than holding the reader.

@@ -674,14 +674,26 @@ void Backend::setDescribing(bool describing) {
 // what keeps a mount that stopped answering from holding a reader.
 static constexpr int videoProbeMs = 8000;
 
-// True when `process` exited well. It runs in a process group of its own,
-// so that past `patience` milliseconds — or as soon as `stop` says the
-// selection moved on — it is killed with whatever it started. A file that
-// never answers can't pin a reader.
-static bool probeFinished(QProcess &process, const QString &program, const QStringList &args, int patience,
-                          const std::function<bool()> &stop) {
+// What one ffprobe run came to. Stopped means the selection moved on or the
+// cap ran out, so it must not be tried again. Failed means it exited with
+// an error, which may be the query rather than the file.
+enum class ProbeEnd { Ok, Failed, Stopped };
+struct ProbeRun {
+    ProbeEnd end = ProbeEnd::Stopped;
+    QByteArray out;
+    QByteArray err;
+};
+
+// Runs ffprobe to its end. Its own process group, so that past `patience`
+// milliseconds — or as soon as `stop` says the selection moved on — it is
+// killed with whatever it started. A file that never answers can't pin a reader.
+static ProbeRun runProbe(const QString &program, const QStringList &args, int patience,
+                         const std::function<bool()> &stop) {
+    ProbeRun run;
     if (stop && stop())
-        return false;
+        return run;
+    QProcess process;
+    process.setStandardInputFile(QProcess::nullDevice());
     process.setChildProcessModifier([] { ::setpgid(0, 0); });
     process.start(program, args);
     QElapsedTimer elapsed;
@@ -691,21 +703,32 @@ static bool probeFinished(QProcess &process, const QString &program, const QStri
             if (process.processId() > 0)
                 ::kill(-pid_t(process.processId()), SIGKILL);
             process.waitForFinished(1000);
-            return false;
+            return run;
         }
         const qint64 left = qint64(patience) - elapsed.elapsed();
         if (left <= 0) {
             if (process.processId() > 0)
                 ::kill(-pid_t(process.processId()), SIGKILL);
             process.waitForFinished(1000);
-            return false;
+            return run;
         }
         if (process.waitForFinished(int(qMin<qint64>(50, left))))
             break;
         if (process.state() == QProcess::NotRunning)
-            return false;
+            return run;
     }
-    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    run.out = process.readAllStandardOutput();
+    run.err = process.readAllStandardError();
+    run.end = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 ? ProbeEnd::Ok
+                                                                                       : ProbeEnd::Failed;
+    return run;
+}
+
+// ffprobe before 5.1 has no stream_side_data section. It rejects the whole
+// query with "No match for section 'stream_side_data'" and never reads the
+// file, so the frame size has to be asked for again without that section.
+static bool sideDataRejected(const QByteArray &err) {
+    return err.contains("stream_side_data");
 }
 
 // The frame as a player shows it: the stored width and height, widened when
@@ -758,6 +781,26 @@ static QSize displayedFrame(const QJsonObject &stream) {
     return QSize(width, height);
 }
 
+static QStringList probeArguments(const QString &path, bool sideData) {
+    // Width, height, pixel aspect and the legacy rotate tag are read by
+    // every ffprobe that speaks -show_entries. The display matrix is a
+    // stream_side_data section, which arrived in 5.1.
+    QString entries = QStringLiteral("stream=width,height,sample_aspect_ratio:stream_tags=rotate");
+    if (sideData)
+        entries += QStringLiteral(":stream_side_data=rotation");
+    return {QStringLiteral("-v"), QStringLiteral("error"),
+            QStringLiteral("-select_streams"), QStringLiteral("v:0"),
+            QStringLiteral("-show_entries"), entries,
+            QStringLiteral("-of"), QStringLiteral("json"), path};
+}
+
+static QSize frameFromProbe(const QByteArray &json) {
+    const QJsonArray streams = QJsonDocument::fromJson(json).object().value(QStringLiteral("streams")).toArray();
+    if (streams.isEmpty())
+        return {};
+    return displayedFrame(streams.at(0).toObject());
+}
+
 // A video's displayed frame, from ffprobe reading the header. Nothing, when
 // ffprobe isn't installed, the file isn't a video, or it doesn't answer in
 // time: the details then omit Dimensions, as they do for a picture whose
@@ -766,21 +809,17 @@ static QSize videoFrameSize(const QString &path, const std::function<bool()> &st
     const QString program = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
     if (program.isEmpty())
         return {};
-    QProcess process;
-    process.setStandardInputFile(QProcess::nullDevice());
-    process.setStandardErrorFile(QProcess::nullDevice());
-    const QStringList args{QStringLiteral("-v"), QStringLiteral("error"),
-                           QStringLiteral("-select_streams"), QStringLiteral("v:0"),
-                           QStringLiteral("-show_entries"),
-                           QStringLiteral("stream=width,height,sample_aspect_ratio:stream_side_data=rotation:stream_tags=rotate"),
-                           QStringLiteral("-of"), QStringLiteral("json"), path};
-    if (!probeFinished(process, program, args, videoProbeMs, stop))
+    const ProbeRun full = runProbe(program, probeArguments(path, true), videoProbeMs, stop);
+    if (full.end == ProbeEnd::Stopped)
         return {};
-    const QJsonArray streams = QJsonDocument::fromJson(process.readAllStandardOutput()).object()
-                                   .value(QStringLiteral("streams")).toArray();
-    if (streams.isEmpty())
+    if (full.end == ProbeEnd::Ok)
+        return frameFromProbe(full.out);
+    if (!sideDataRejected(full.err) || (stop && stop()))
         return {};
-    return displayedFrame(streams.at(0).toObject());
+    const ProbeRun plain = runProbe(program, probeArguments(path, false), videoProbeMs, stop);
+    if (plain.end != ProbeEnd::Ok)
+        return {};
+    return frameFromProbe(plain.out);
 }
 
 void Backend::describe(const QVariantMap &item, bool inTrash) {
